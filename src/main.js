@@ -521,7 +521,7 @@ async function segmentsFor(i) {
     image = await reader.doc.getImage(i);
     if (!image) return [];
   }
-  const segs = await translatePage({ text, imageB64: image, mode: s.mode, target: s.target, source: reader.book.source });
+  const segs = await translatePage({ text, imageB64: image, mode: s.mode, target: s.target, source: reader.book.source }, () => { if (i === reader.page) status(t('busyRetry')); });
   if (segs.length) await cache.put(k, segs);
   return segs;
 }
@@ -563,8 +563,10 @@ async function loadPage(i, { keepAudio = false } = {}) {
       transEl.innerHTML = `<div class="callout"><p>${t('needKey')}</p><button class="btn primary" id="conn">${t('connectAi')}</button></div>`;
       $('#conn').addEventListener('click', () => go('ai'));
     } else {
-      transEl.innerHTML = `<div class="callout"><p>${t('aiError')}: ${esc(navigator.onLine ? e.message : t('offline'))}</p><button class="btn" id="retry">${t('retry')}</button></div>`;
+      const why = !navigator.onLine ? t('offline') : e.code === 'busy' ? t('busyFail') : e.message;
+      transEl.innerHTML = `<div class="callout"><p>${t('aiError')}: ${esc(why)}</p>${e.code === 'busy' ? `<button class="btn ghost" id="other">${t('tryOtherAi')}</button>` : ''}<button class="btn" id="retry">${t('retry')}</button></div>`;
       $('#retry').addEventListener('click', () => loadPage(i));
+      $('#other')?.addEventListener('click', () => go('ai'));
     }
     stopPlayback();
     return;

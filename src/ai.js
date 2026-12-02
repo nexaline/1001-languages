@@ -186,12 +186,53 @@ function parseSegments(text) {
   } catch { return []; }
 }
 
-export async function translatePage({ text, imageB64, mode, target, source }) {
+// Busy / rate-limited / temporary server errors are worth retrying.
+const BUSY = /high demand|overloaded|unavailable|try again|rate limit|resource.?exhausted|quota|timeout|HTTP 5\d\d|HTTP 429/i;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// Other models to try when the chosen one is busy.
+const BACKUP = {
+  gemini: ['gemini-2.5-flash', 'gemini-flash-latest', 'gemini-2.5-flash-lite', 'gemini-flash-lite-latest', 'gemini-2.0-flash'],
+  claude: ['claude-haiku-4-5'],
+  openai: ['gpt-4o-mini', 'gpt-4.1-mini'],
+  grok: ['grok-3-mini'],
+};
+
+export async function translatePage(args, onRetry) {
+  const s = settings();
+  const provider = s.provider;
+  if (!provider || !s.keys[provider]) throw Object.assign(new Error('no-key'), { code: 'no-key' });
+  const first = s.models[provider] || PROVIDERS[provider].fallbackModel;
+  const models = [first, ...BACKUP[provider].filter((m) => m !== first)];
+  let lastErr;
+  for (let mi = 0; mi < models.length; mi++) {
+    const tries = mi === 0 ? 3 : 1;
+    for (let k = 0; k < tries; k++) {
+      try {
+        const segs = await translateWith(models[mi], args);
+        // Remember a backup model that worked, so the next pages go faster.
+        if (mi > 0) save({ models: { ...settings().models, [provider]: models[mi] } });
+        return segs;
+      } catch (e) {
+        lastErr = e;
+        const msg = String(e.message || e);
+        const notFound = /not found|does not exist|not supported|404/i.test(msg);
+        if (notFound) break; // try the next model
+        if (!BUSY.test(msg)) throw e; // a real error (bad key etc.)
+        onRetry?.(models[mi]);
+        if (k < tries - 1) await sleep(2000 * (k + 1) + Math.random() * 800);
+      }
+    }
+  }
+  const err = new Error(String(lastErr?.message || lastErr));
+  err.code = 'busy';
+  throw err;
+}
+
+async function translateWith(model, { text, imageB64, mode, target, source }) {
   const s = settings();
   const provider = s.provider;
   const key = s.keys[provider];
-  if (!provider || !key) throw Object.assign(new Error('no-key'), { code: 'no-key' });
-  const model = s.models[provider] || PROVIDERS[provider].fallbackModel;
   const sys = instructions(mode, target, source);
   const userText = text && text.trim().length > 20
     ? `PAGE TEXT:\n${text}`
