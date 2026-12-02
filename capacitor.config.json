@@ -1,0 +1,17 @@
+{
+  "appId": "com.astrolab.languages1001",
+  "appName": "1001 Languages",
+  "webDir": "www",
+  "android": {
+    "backgroundColor": "#F7F8FC"
+  },
+  "plugins": {
+    "CapacitorUpdater": {
+      "autoUpdate": false,
+      "appReadyTimeout": 15000,
+      "autoDeleteFailed": true,
+      "autoDeletePrevious": true,
+      "resetWhenUpdate": true
+    }
+  }
+}

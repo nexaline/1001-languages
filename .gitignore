@@ -1,0 +1,12 @@
+node_modules/
+android/
+www/app.js
+www/vendor/
+www/ort/
+www/piper/
+www/fonts/
+www/voices/
+www/version.json
+dist/
+*.log
+*.whl

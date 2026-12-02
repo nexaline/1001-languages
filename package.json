@@ -1,0 +1,35 @@
+{
+  "name": "1001-languages",
+  "version": "1.0.0",
+  "description": "1001 Languages — read any book aloud, translated into your language. By Astrolab.",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "serve": "python3 -m http.server 8765 --directory www"
+  },
+  "keywords": [],
+  "author": "Mohammad Reza Samadian (Astrolab)",
+  "license": "UNLICENSED",
+  "dependencies": {
+    "@capacitor-community/keep-awake": "^8.0.1",
+    "@capacitor/android": "^8.6.3",
+    "@capacitor/app": "^8.1.2",
+    "@capacitor/cli": "^8.6.3",
+    "@capacitor/core": "^8.6.3",
+    "@capacitor/file-transfer": "^2.0.7",
+    "@capacitor/filesystem": "^8.1.6",
+    "@capacitor/preferences": "^8.0.1",
+    "@capgo/capacitor-updater": "^8.54.2",
+    "@diffusionstudio/piper-wasm": "^1.0.0",
+    "@fontsource/montserrat": "^5.3.0",
+    "jszip": "^3.10.2",
+    "onnxruntime-web": "^1.31.1",
+    "pdfjs-dist": "^6.5.438",
+    "vazirmatn": "^33.0.3"
+  },
+  "devDependencies": {
+    "@capacitor/assets": "^4.0.0",
+    "@resvg/resvg-js": "^2.6.2",
+    "esbuild": "^0.28.2"
+  },
+  "private": true
+}

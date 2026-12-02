@@ -1,0 +1,5 @@
+# Voices copied to our own GitHub release "voices-v1" (works better from Iran than Hugging Face).
+# One voice key per line; a trailing * means "all voices starting with this".
+fa_IR-*
+en_US-lessac-medium
+en_US-lessac-low

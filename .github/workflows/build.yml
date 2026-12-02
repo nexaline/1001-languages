@@ -1,0 +1,107 @@
+name: Build 1001 Languages
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Install
+        run: npm ci
+
+      - name: Version
+        run: echo "VERSION=0.1.${{ github.run_number }}" >> "$GITHUB_ENV"
+
+      - name: Voices catalog
+        run: |
+          curl -fsSL -o voices.json https://huggingface.co/rhasspy/piper-voices/resolve/main/voices.json
+          node scripts/voices-catalog.mjs voices.json
+
+      - name: Copy voices to our own release (only the missing ones)
+        run: |
+          if gh release view voices-v1 >/dev/null 2>&1; then
+            existing=$(gh release view voices-v1 --json assets -q '.assets[].name')
+          else
+            gh release create voices-v1 --title "Voices" --notes "Piper voices copied here so the app can download them from GitHub." --latest=false
+            existing=""
+          fi
+          mkdir -p vdl
+          while read -r key path; do
+            [ -z "$key" ] && continue
+            if echo "$existing" | grep -qx "$key.onnx"; then continue; fi
+            echo "Copying $key"
+            curl -fsSL -o "vdl/$key.onnx" "https://huggingface.co/rhasspy/piper-voices/resolve/main/$path"
+            curl -fsSL -o "vdl/$key.onnx.json" "https://huggingface.co/rhasspy/piper-voices/resolve/main/$path.json"
+            gh release upload voices-v1 "vdl/$key.onnx" "vdl/$key.onnx.json" --clobber
+            rm -f vdl/*
+          done < voices-to-mirror.txt
+
+      - name: Build web app
+        run: node scripts/build.mjs --version "$VERSION"
+
+      - name: Live-update bundle
+        run: (cd www && zip -qr "../web-$VERSION.zip" .)
+
+      - name: Android project
+        run: |
+          npx cap add android
+          npx capacitor-assets generate --android \
+            --iconBackgroundColor '#0A1836' --iconBackgroundColorDark '#0A1836' \
+            --splashBackgroundColor '#F7F8FC' --splashBackgroundColorDark '#0B1A3A'
+          sed -i "s/versionCode [0-9]*/versionCode ${{ github.run_number }}/; s/versionName \"[^\"]*\"/versionName \"$VERSION\"/" android/app/build.gradle
+          npx cap sync android
+
+      - name: Build APK
+        run: cd android && ./gradlew --no-daemon assembleRelease
+
+      - name: Sign APK
+        env:
+          KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
+          KEYSTORE_PASS: ${{ secrets.KEYSTORE_PASS }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+        run: |
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > ks.jks; KS=ks.jks; PASS="$KEYSTORE_PASS"; ALIAS="$KEY_ALIAS"
+          else
+            KS=signing/test-release.keystore; PASS=astrolab-test; ALIAS=astrolab
+          fi
+          "$BT/zipalign" -p -f 4 android/app/build/outputs/apk/release/app-release-unsigned.apk aligned.apk
+          "$BT/apksigner" sign --ks "$KS" --ks-pass "pass:$PASS" --ks-key-alias "$ALIAS" --out "1001-languages-$VERSION.apk" aligned.apk
+          ls -la "1001-languages-$VERSION.apk"
+
+      - name: Publish release
+        run: |
+          REPO="${{ github.repository }}"
+          BASE="https://github.com/$REPO/releases/download/v$VERSION"
+          printf '{"version":"%s","url":"%s/web-%s.zip","apk":"%s/1001-languages-%s.apk","minNative":"%s"}\n' \
+            "$VERSION" "$BASE" "$VERSION" "$BASE" "$VERSION" "$(cat native-version.txt)" > web.json
+          gh release create "v$VERSION" "1001-languages-$VERSION.apk" "web-$VERSION.zip" web.json \
+            --title "1001 Languages $VERSION" \
+            --notes "Install: download 1001-languages-$VERSION.apk on your Android phone and open it." \
+            --latest
