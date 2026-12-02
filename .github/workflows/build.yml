@@ -73,6 +73,8 @@ jobs:
           npx capacitor-assets generate --android \
             --iconBackgroundColor '#0A1836' --iconBackgroundColorDark '#0A1836' \
             --splashBackgroundColor '#F7F8FC' --splashBackgroundColorDark '#0B1A3A'
+          # Phones only (no emulator x86 code): keeps the APK much smaller.
+          sed -i "/defaultConfig {/a\\        ndk { abiFilters 'arm64-v8a', 'armeabi-v7a' }" android/app/build.gradle
           sed -i "s/versionCode [0-9]*/versionCode ${{ github.run_number }}/; s/versionName \"[^\"]*\"/versionName \"$VERSION\"/" android/app/build.gradle
           npx cap sync android
 
