@@ -9,6 +9,7 @@ import { PROVIDERS, connect, translatePage } from './ai.js';
 import * as voices from './voices.js';
 import * as tts from './tts.js';
 import { APP_VERSION, checkForUpdate } from './updater.js';
+import * as offline from './offline.js';
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
@@ -444,6 +445,7 @@ function viewReader() {
       <button class="chip ${s.subtitles ? 'on' : ''}" id="sub" title="${t('subtitles')}">CC</button>
       <button class="chip ${s.highlight ? 'on' : ''}" id="hl" title="${t('highlightOriginal')}">Aa</button>
       <button class="chip" id="book" title="${t('audiobook')}">${ICON.moon}</button>
+      <button class="chip" id="pre" title="${t('preTitle')}">${ICON.down}</button>
     </div>
     <div class="stage">
       <div class="orig" id="orig"></div>
@@ -470,6 +472,7 @@ function viewReader() {
   $('#sub').addEventListener('click', () => { save({ subtitles: !settings().subtitles }); keepPlaying(viewReader); });
   $('#hl').addEventListener('click', () => { save({ highlight: !settings().highlight }); keepPlaying(viewReader); });
   $('#book').addEventListener('click', audiobook);
+  $('#pre').addEventListener('click', prefetchSheet);
   $('#mode').addEventListener('click', modeSheet);
   $('#prev').addEventListener('click', () => turn(-1));
   $('#next').addEventListener('click', () => turn(1));
@@ -505,32 +508,177 @@ function turn(d) {
   gotoPage(n);
 }
 
-const cacheKey = (i) => { const s = settings(); return `${reader.book.id}|${i}|${s.mode}|${s.target}|${reader.book.source || 'auto'}|${s.provider || 'none'}`; };
+const keyBase = (b, i) => { const s = settings(); return `${b.id}|${i}|${s.target}|${b.source || 'auto'}`; };
+const aiKey = (b, i) => { const s = settings(); return `${keyBase(b, i)}|${s.mode}|${s.provider || 'none'}`; };
+const offKey = (b, i) => `${keyBase(b, i)}|offline`;
+const hasAi = () => { const s = settings(); return !!(s.provider && s.keys[s.provider]); };
+const tag = (segs, offline) => { segs.offline = offline; return segs; };
 
-async function segmentsFor(i) {
-  const k = cacheKey(i);
-  const hit = await cache.get(k);
-  if (hit) return hit;
+// AI translation if we can; otherwise (no key, no internet, AI failing) the free offline one.
+async function segmentsFor(i, { book = reader.book, doc = reader.doc, aiOnly = false, quiet = false } = {}) {
   const s = settings();
-  const text = await reader.doc.getText(i);
-  if (!s.provider || !s.keys[s.provider]) {
-    const err = new Error('no-key'); err.code = 'no-key'; throw err;
+  const hit = await cache.get(aiKey(book, i));
+  if (hit) return tag(hit, false);
+  const text = await doc.getText(i);
+  let aiErr = null;
+  if (hasAi() && navigator.onLine) {
+    try {
+      let image = null;
+      if (text.trim().length < 20) {
+        image = await doc.getImage(i);
+        if (!image) return tag([], false);
+      }
+      const segs = await translatePage({ text, imageB64: image, mode: s.mode, target: s.target, source: book.source },
+        () => { if (!quiet && book === reader.book && i === reader.page) status(t('busyRetry')); });
+      if (segs.length) await cache.put(aiKey(book, i), segs);
+      return tag(segs, false);
+    } catch (e) {
+      if (aiOnly || e.code === 'no-key') throw e;
+      aiErr = e;
+      if (!/busy/.test(e.code || '') && navigator.onLine && !/network|failed to fetch|timeout|unable to resolve|connect/i.test(String(e.message))) throw e;
+    }
   }
-  let image = null;
+  if (aiOnly) throw Object.assign(new Error(t('offline')), { code: 'net' });
+  const offHit = await cache.get(offKey(book, i));
+  if (offHit) return tag(offHit, true);
   if (text.trim().length < 20) {
-    image = await reader.doc.getImage(i);
-    if (!image) return [];
+    if (aiErr) throw aiErr;
+    return tag([], true);
   }
-  const segs = await translatePage({ text, imageB64: image, mode: s.mode, target: s.target, source: reader.book.source }, () => { if (i === reader.page) status(t('busyRetry')); });
-  if (segs.length) await cache.put(k, segs);
-  return segs;
+  try {
+    const segs = await offline.translatePageOffline({ text, source: book.source, target: s.target });
+    if (segs.length) await cache.put(offKey(book, i), segs);
+    return tag(segs, true);
+  } catch (e) {
+    if (e.code === 'no-offline' && !hasAi()) throw Object.assign(new Error('no-key'), { code: 'no-key' });
+    if (aiErr && e.code === 'no-offline') throw aiErr;
+    throw e;
+  }
 }
 
 const pending = new Map();
-function segmentsOnce(i) {
-  const k = cacheKey(i);
-  if (!pending.has(k)) pending.set(k, segmentsFor(i).finally(() => setTimeout(() => pending.delete(k), 0)));
+function segmentsOnce(i, opts = {}) {
+  const k = `${aiKey(reader.book, i)}|${opts.aiOnly ? 'ai' : 'any'}`;
+  if (!pending.has(k)) pending.set(k, segmentsFor(i, opts).finally(() => setTimeout(() => pending.delete(k), 0)));
   return pending.get(k);
+}
+
+/* ---- translating ahead, in the background, while online ---- */
+const pre = { running: false, bookId: null, from: 0, to: 0, done: 0, stop: false };
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const waitOnline = () => (navigator.onLine ? Promise.resolve() : new Promise((r) => window.addEventListener('online', r, { once: true })));
+
+async function readyCount(book, from, to) {
+  let n = 0;
+  for (let i = from; i <= to; i++) if (await cache.get(aiKey(book, i))) n++;
+  return n;
+}
+
+async function startPrefetch(from, to) {
+  const b = reader.book;
+  if (!b || !hasAi()) { go('ai'); return; }
+  to = Math.min(to, reader.doc.numPages - 1);
+  b.prefetch = { from, to };
+  await books.put(b);
+  pre.stop = false;
+  if (pre.running && pre.bookId === b.id) { pre.from = from; pre.to = to; return; }
+  runPrefetch();
+}
+
+async function runPrefetch() {
+  const b = reader.book;
+  if (!b?.prefetch || pre.running) return;
+  Object.assign(pre, { running: true, bookId: b.id, from: b.prefetch.from, to: b.prefetch.to, stop: false });
+  pre.done = await readyCount(b, pre.from, pre.to);
+  preBadge();
+  for (let i = pre.from; i <= pre.to && !pre.stop && reader.book === b; i++) {
+    if (await cache.get(aiKey(b, i))) continue;
+    let tries = 0;
+    for (;;) {
+      if (pre.stop || reader.book !== b) break;
+      await waitOnline();
+      try {
+        await segmentsOnce(i, { aiOnly: true, quiet: true });
+        pre.done++;
+        preBadge();
+        await sleep(1500);
+        break;
+      } catch (e) {
+        if (e.code === 'no-key' || !/busy|net/.test(e.code || '') && navigator.onLine && tries > 1) { pre.stop = true; toast(`${t('aiError')}: ${e.message}`); break; }
+        tries++;
+        await sleep(Math.min(60000, 10000 * tries));
+      }
+    }
+  }
+  const finished = !pre.stop && reader.book === b;
+  pre.running = false;
+  if (finished) { delete b.prefetch; await books.put(b); toast(t('preDone')); }
+  preBadge();
+}
+
+function stopPrefetch() {
+  pre.stop = true;
+  if (reader.book) { delete reader.book.prefetch; books.put(reader.book); }
+  preBadge();
+}
+
+function preBadge() {
+  const el = $('#pre');
+  if (!el) return;
+  const on = pre.running && reader.book && pre.bookId === reader.book.id;
+  el.classList.toggle('on', on);
+  el.innerHTML = on ? `${ICON.down}<small>${nf(pre.done)}/${nf(pre.to - pre.from + 1)}</small>` : ICON.down;
+}
+
+async function prefetchSheet() {
+  const b = reader.book;
+  const s = settings();
+  const n = reader.doc.numPages;
+  const canOff = await offline.available();
+  const sheet = document.createElement('div');
+  sheet.className = 'sheet-wrap';
+  const opt = (id, label, sub) => `<button class="mode" data-pre="${id}"><span class="mode-ic teal">${ICON.down}</span><span><b>${label}</b><span class="muted small">${sub}</span></span></button>`;
+  sheet.innerHTML = `<div class="sheet">
+    <h3>${t('preTitle')}</h3>
+    <p class="muted small">${t('preIntro')}</p>
+    ${pre.running && pre.bookId === b.id ? `<div class="note">${t('preRunning')} ${nf(pre.done)}/${nf(pre.to - pre.from + 1)}</div><button class="btn block" data-pre="stop">${t('preStop')}</button>` : ''}
+    ${opt('10', t('preNext10'), t('preNextSub'))}
+    ${opt('50', t('preNext50'), t('preNextSub'))}
+    ${opt('all', t('preAll'), `${nf(n)} ${t('prePages')}`)}
+    <h3>${t('offTitle')}</h3>
+    <p class="muted small">${canOff ? t('offIntro') : t('offNeedsApk')}</p>
+    ${canOff ? `<button class="btn block outline" id="offpack">${ICON.down}${t('offDownload')} (${lang(b.source === 'auto' ? 'en' : b.source).name} + ${lang(s.target).name})</button><p class="small muted" id="offmsg"></p>` : ''}
+  </div>`;
+  document.body.append(sheet);
+  sheet.addEventListener('click', (e) => { if (e.target === sheet) sheet.remove(); });
+  $$('[data-pre]', sheet).forEach((x) => x.addEventListener('click', () => {
+    const v = x.dataset.pre;
+    sheet.remove();
+    if (v === 'stop') return stopPrefetch();
+    const from = reader.page;
+    startPrefetch(v === 'all' ? 0 : from, v === 'all' ? n - 1 : from + (+v) - 1);
+    toast(t('preStarted'));
+  }));
+  $('#offpack', sheet)?.addEventListener('click', () => downloadPacks($('#offmsg', sheet), $('#offpack', sheet)));
+}
+
+async function downloadPacks(msgEl, btn) {
+  const b = reader.book;
+  let src = b.source;
+  if (src === 'auto') src = (await offline.detect(await reader.doc.getText(reader.page))) || 'en';
+  if (btn) btn.disabled = true;
+  if (msgEl) msgEl.textContent = t('offDownloading');
+  try {
+    if (!offline.supports(src, settings().target)) throw new Error(t('offLangNo'));
+    await offline.prepare(src, settings().target);
+    if (msgEl) msgEl.textContent = t('offReady');
+    toast(t('offReady'));
+    if (!reader.segs.length) loadPage(reader.page);
+  } catch (e) {
+    if (msgEl) msgEl.textContent = `${t('error')}: ${e.message || e}`;
+    else toast(`${t('error')}: ${e.message || e}`);
+    if (btn) btn.disabled = false;
+  }
 }
 
 async function loadPage(i, { keepAudio = false } = {}) {
@@ -559,26 +707,34 @@ async function loadPage(i, { keepAudio = false } = {}) {
   } catch (e) {
     if (token !== reader.loadToken) return;
     status('');
+    const canOff = await offline.available();
     if (e.code === 'no-key') {
-      transEl.innerHTML = `<div class="callout"><p>${t('needKey')}</p><button class="btn primary" id="conn">${t('connectAi')}</button></div>`;
+      transEl.innerHTML = `<div class="callout"><p>${t('needKey')}</p><button class="btn primary" id="conn">${t('connectAi')}</button>${canOff ? `<p class="small muted">${t('orOffline')}</p><button class="btn outline" id="pack">${t('offDownload')}</button>` : ''}</div>`;
       $('#conn').addEventListener('click', () => go('ai'));
+    } else if (e.code === 'offline-pack') {
+      transEl.innerHTML = `<div class="callout"><p>${t('offNeedPack')}</p><button class="btn primary" id="pack">${t('offDownload')}</button><p class="small muted" id="packmsg"></p>${hasAi() ? `<button class="btn" id="retry">${t('retry')}</button>` : ''}</div>`;
+    } else if (e.code === 'offline-lang') {
+      transEl.innerHTML = `<div class="callout"><p>${t('offLangNo')}</p><button class="btn" id="retry">${t('retry')}</button></div>`;
     } else {
       const why = !navigator.onLine ? t('offline') : e.code === 'busy' ? t('busyFail') : e.message;
       transEl.innerHTML = `<div class="callout"><p>${t('aiError')}: ${esc(why)}</p>${e.code === 'busy' ? `<button class="btn ghost" id="other">${t('tryOtherAi')}</button>` : ''}<button class="btn" id="retry">${t('retry')}</button></div>`;
-      $('#retry').addEventListener('click', () => loadPage(i));
       $('#other')?.addEventListener('click', () => go('ai'));
     }
+    $('#retry')?.addEventListener('click', () => loadPage(i));
+    $('#pack')?.addEventListener('click', () => downloadPacks($('#packmsg'), $('#pack')));
     stopPlayback();
     return;
   }
   if (token !== reader.loadToken) return;
   reader.segs = segs;
-  status(segs.length ? '' : t('noText'));
+  status(segs.length ? (segs.offline ? t('offUsed') : '') : t('noText'));
   transEl.innerHTML = segs.map((sg, j) => `<span class="sg" data-i="${j}">${esc(sg.t)}</span> `).join('');
   $$('.sg', transEl).forEach((el) => el.addEventListener('click', () => { const was = reader.playing; stopPlayback(); reader.idx = +el.dataset.i; mark(reader.idx); if (was || true) startPlayback(reader.idx); }));
   if (reader.playing || keepAudio) mark(reader.idx);
-  // Prepare the next page in the background.
-  if (i + 1 < reader.doc.numPages) segmentsOnce(i + 1).catch(() => {});
+  // Prepare the next two pages in the background.
+  (async () => { for (let k = 1; k <= 2 && i + k < reader.doc.numPages; k++) { if (token !== reader.loadToken) return; await segmentsOnce(i + k).catch(() => {}); } })();
+  if (reader.book.prefetch && !pre.running) runPrefetch();
+  preBadge();
   voiceLabel();
 }
 

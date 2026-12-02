@@ -11,6 +11,8 @@
   "license": "UNLICENSED",
   "dependencies": {
     "@capacitor-community/keep-awake": "^8.0.1",
+    "@capacitor-mlkit/language-identification": "^8.2.2",
+    "@capacitor-mlkit/translation": "^8.2.2",
     "@capacitor/android": "^8.6.3",
     "@capacitor/app": "^8.1.2",
     "@capacitor/cli": "^8.6.3",

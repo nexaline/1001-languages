@@ -204,3 +204,6 @@ input[type=range]{accent-color:var(--accent);height:24px}
 body[data-screen=reader] #toast{bottom:auto;top:calc(70px + env(safe-area-inset-top))}
 :root[data-theme=night] .continue,:root[data-theme=night] .player{background:#16305E}
 :root[data-theme=night] .mini>*{background:#1F3B70}
+#pre.on{background:var(--teal-soft);color:var(--teal-text);border-color:var(--teal);gap:3px;padding:0 8px;width:auto}
+#pre small{font-family:Montserrat,sans-serif;font-size:11px}
+.sheet h3{margin-top:6px}
