@@ -1,7 +1,7 @@
 // Piper voices: the catalog, downloads (from our GitHub first, then Hugging Face) and local files.
 import { Capacitor } from '@capacitor/core';
 import { Filesystem, Directory } from '@capacitor/filesystem';
-import { FileTransfer } from '@capacitor/file-transfer';
+import * as dl from './downloads.js';
 import { piperPrefix } from './languages.js';
 import { settings, save } from './store.js';
 
@@ -49,6 +49,7 @@ export async function isInstalled(key) {
   await catalog();
   if (isBundled(key)) return true;
   if (!Capacitor.isNativePlatform()) return !!localStorage.getItem('webvoice:' + key);
+  if (dl.job('voice:' + key)) return false;
   try {
     await Filesystem.stat({ path: localPath(key, '.onnx'), directory: Directory.Data });
     await Filesystem.stat({ path: localPath(key, '.onnx.json'), directory: Directory.Data });
@@ -56,39 +57,19 @@ export async function isInstalled(key) {
   } catch { return false; }
 }
 
-async function urlsFor(v, ext) {
-  const urls = [];
-  if (v.mirrored) urls.push(`${MIRROR}/${v.key}${ext}`);
-  urls.push(`${HF}/${v.path}${ext === '.onnx' ? '' : '.json'}`);
-  return urls;
-}
+const urlFor = (v, ext) => (v.mirrored ? `${MIRROR}/${v.key}${ext}` : `${HF}/${v.path}${ext === '.onnx' ? '' : '.json'}`);
 
-export async function download(v, onProgress) {
+// Starts a background download (keeps going when the app is closed). Progress: downloads.onChange.
+export async function download(v) {
   if (!Capacitor.isNativePlatform()) { localStorage.setItem('webvoice:' + v.key, '1'); return; }
-  await Filesystem.mkdir({ path: 'voices', directory: Directory.Data, recursive: true }).catch(() => {});
-  for (const ext of ['.onnx.json', '.onnx']) {
-    const { uri } = await Filesystem.getUri({ path: localPath(v.key, ext) + '.part', directory: Directory.Data });
-    let lastErr;
-    let ok = false;
-    for (const url of await urlsFor(v, ext)) {
-      let handle;
-      try {
-        if (ext === '.onnx' && onProgress) {
-          handle = await FileTransfer.addListener('progress', (p) => {
-            if (p.type === 'download' || !p.type) onProgress(p.bytes, p.lengthComputable ? p.contentLength : v.size);
-          });
-        }
-        await FileTransfer.downloadFile({ url, path: uri, progress: ext === '.onnx' });
-        ok = true;
-        break;
-      } catch (e) { lastErr = e; } finally { handle?.remove(); }
-    }
-    if (!ok) throw lastErr || new Error('download failed');
-    await Filesystem.rename({ from: localPath(v.key, ext) + '.part', to: localPath(v.key, ext), directory: Directory.Data, toDirectory: Directory.Data });
-  }
+  await dl.start('voice:' + v.key, `${prettyName(v)} · ${v.lang}`, [
+    { url: urlFor(v, '.onnx.json'), path: localPath(v.key, '.onnx.json') },
+    { url: urlFor(v, '.onnx'), path: localPath(v.key, '.onnx') },
+  ]);
 }
 
 export async function remove(key) {
+  await dl.cancel('voice:' + key);
   if (!Capacitor.isNativePlatform()) { localStorage.removeItem('webvoice:' + key); return; }
   for (const ext of ['.onnx', '.onnx.json']) await Filesystem.deleteFile({ path: localPath(key, ext), directory: Directory.Data }).catch(() => {});
 }

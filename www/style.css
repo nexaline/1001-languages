@@ -218,3 +218,7 @@ body[data-screen=reader] #toast{bottom:auto;top:calc(70px + var(--sat))}
 .welcome-logo{width:96px;height:96px;border-radius:24px}
 input[dir=ltr],select[dir=ltr]{direction:ltr;text-align:left;unicode-bidi:plaintext}
 .callout p,.err,#msg{unicode-bidi:plaintext}
+.job{display:flex;flex-direction:column;gap:6px;margin-top:8px}
+.err-job{flex-direction:row;align-items:center;gap:8px;flex-wrap:wrap}
+.spin-dot{display:inline-block;width:10px;height:10px;margin-inline-end:6px;border-radius:50%;border:2px solid var(--teal);border-top-color:transparent;animation:spin 1s linear infinite;vertical-align:middle}
+.top .pill .ic{width:16px;height:16px}

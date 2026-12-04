@@ -2,7 +2,7 @@
 // Downloaded once from our GitHub release (Hugging Face as a backup). License: CC-BY-NC 4.0.
 import { Capacitor } from '@capacitor/core';
 import { Filesystem, Directory } from '@capacitor/filesystem';
-import { FileTransfer } from '@capacitor/file-transfer';
+import * as dl from './downloads.js';
 
 const REPO = __REPO__;
 const GH = `https://github.com/${REPO}/releases/download/models-v1`;
@@ -37,41 +37,21 @@ export async function installed() {
   if (!Capacitor.isNativePlatform()) {
     try { return (await fetch('./models/nllb/onnx/decoder_model_merged_quantized.onnx', { method: 'HEAD' })).ok; } catch { return false; }
   }
+  if (dl.job('nllb')) return false;
   try {
     for (const [p] of FILES) await Filesystem.stat({ path: 'models/' + p, directory: Directory.Data });
     return true;
   } catch { return false; }
 }
 
-export async function download(onProgress) {
+// Background download (keeps going when the app is closed). Progress: downloads.onChange.
+export async function download() {
   if (!Capacitor.isNativePlatform()) throw new Error('only on the phone');
-  let sizes = {};
-  try {
-    const r = await fetch(`https://api.github.com/repos/${REPO}/releases/tags/models-v1`);
-    for (const a of (await r.json()).assets || []) sizes[a.name] = a.size;
-  } catch { sizes = {}; }
-  const total = FILES.reduce((n, f) => n + (sizes[f[1]] || 1e6), 0);
-  let doneBytes = 0;
-  for (const [path, gh, hf] of FILES) {
-    const target = 'models/' + path;
-    const have = await Filesystem.stat({ path: target, directory: Directory.Data }).catch(() => null);
-    if (have && (!sizes[gh] || have.size === sizes[gh])) { doneBytes += sizes[gh] || 1e6; onProgress?.(doneBytes / total); continue; }
-    await Filesystem.mkdir({ path: target.slice(0, target.lastIndexOf('/')), directory: Directory.Data, recursive: true }).catch(() => {});
-    const { uri } = await Filesystem.getUri({ path: target + '.part', directory: Directory.Data });
-    let ok = false;
-    let lastErr;
-    for (const url of [`${GH}/${gh}`, hf && `${HF}/${hf}`].filter(Boolean)) {
-      const h = await FileTransfer.addListener('progress', (p) => onProgress?.((doneBytes + (p.bytes || 0)) / total));
-      try { await FileTransfer.downloadFile({ url, path: uri, progress: true }); ok = true; break; } catch (e) { lastErr = e; } finally { h.remove(); }
-    }
-    if (!ok) throw lastErr || new Error('download failed');
-    await Filesystem.rename({ from: target + '.part', to: target, directory: Directory.Data, toDirectory: Directory.Data });
-    doneBytes += sizes[gh] || 1e6;
-    onProgress?.(doneBytes / total);
-  }
+  await dl.start('nllb', 'Offline AI translator (NLLB-200)', FILES.map(([path, gh]) => ({ url: `${GH}/${gh}`, path: 'models/' + path })));
 }
 
 export async function remove() {
+  await dl.cancel('nllb');
   await Filesystem.rmdir({ path: 'models', directory: Directory.Data, recursive: true }).catch(() => {});
   worker?.terminate();
   worker = null;

@@ -7,6 +7,7 @@ import { books, cache, settings, save } from './store.js';
 import { openDoc } from './docs.js';
 import { PROVIDERS, connect, translatePage, detectProvider, disconnect, connected, refreshAll } from './ai.js';
 import * as nllb from './nllb.js';
+import * as dl from './downloads.js';
 import * as voices from './voices.js';
 import * as tts from './tts.js';
 import { APP_VERSION, checkForUpdate } from './updater.js';
@@ -35,6 +36,8 @@ const ICON = {
   ext: '<svg viewBox="0 0 24 24" class="ic"><path d="M14 4h6v6M20 4l-9 9M18 14v5H5V6h5"/></svg>',
   moon: '<svg viewBox="0 0 24 24" class="ic"><path d="M20 14A8 8 0 1 1 10 4a6 6 0 0 0 10 10z"/></svg>',
   more: '<svg viewBox="0 0 24 24" class="ic fill"><circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/></svg>',
+  cloud: '<svg viewBox="0 0 24 24" class="ic"><path d="M7 18h10a4 4 0 0 0 0-8 6 6 0 0 0-11.5 1.5A3.3 3.3 0 0 0 7 18z"/></svg>',
+  phone: '<svg viewBox="0 0 24 24" class="ic"><rect x="7" y="3" width="10" height="18" rx="2"/><path d="M11 18h2"/></svg>',
   key: '<svg viewBox="0 0 24 24" class="ic"><circle cx="8" cy="15" r="4"/><path d="M11 12l9-9M17 6l3 3"/></svg>',
   trash: '<svg viewBox="0 0 24 24" class="ic"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/></svg>',
 };
@@ -327,15 +330,16 @@ async function viewVoices({ code } = {}) {
   const my = renderId;
   const rows = await Promise.all(list.map(async (v) => {
     const inst = await voices.isInstalled(v.key);
+    const job = dl.job('voice:' + v.key);
     const g = voices.gender(v);
     return `<div class="voice ${chosen === v.key ? 'on' : ''}">
       <span class="avatar ${g || ''}">${esc(v.name[0].toUpperCase())}</span>
       <div class="grow"><b dir="ltr">${esc(voices.prettyName(v))}</b><br><span class="small muted">${g ? t(g) + ' · ' : ''}${t('quality')} ${esc(v.quality)} · ${v.lang}${voices.isBundled(v.key) ? ' · ' + t('builtIn') : ''}${!inst && v.size ? ' · ' + nf(Math.round(v.size / 1e6)) + ' ' + t('mb') : ''}</span>
-        <div class="prog" id="p-${v.key}" hidden><i></i></div></div>
-      ${inst
+        ${jobHtml('voice:' + v.key)}</div>
+      ${job ? '' : inst
         ? `<div class="col"><button class="btn sm ${chosen === v.key ? 'primary' : ''}" data-use="${v.key}">${chosen === v.key ? t('selected') : t('useVoice')}</button><button class="btn sm ghost" data-listen="${v.key}">${ICON.play}</button></div>`
         : `<button class="btn sm teal" data-dl="${v.key}">${ICON.down}${t('download')}</button>`}
-      ${inst && !voices.isBundled(v.key) ? `<button class="icon-btn" data-del="${v.key}" aria-label="${t('deleteVoice')}">${ICON.trash}</button>` : ''}
+      ${inst && !job && !voices.isBundled(v.key) ? `<button class="icon-btn" data-del="${v.key}" aria-label="${t('deleteVoice')}">${ICON.trash}</button>` : ''}
     </div>`;
   }));
   if (my !== renderId) return;
@@ -361,44 +365,59 @@ async function viewVoices({ code } = {}) {
   $$('[data-use]').forEach((b) => b.addEventListener('click', () => { voices.chooseVoice(c, b.dataset.use); render(); }));
   $$('[data-del]').forEach((b) => b.addEventListener('click', async () => { await voices.remove(b.dataset.del); render(); }));
   $$('[data-listen]').forEach((b) => b.addEventListener('click', () => sample(b.dataset.listen, c)));
+  bindJobs();
   $$('[data-dl]').forEach((b) => b.addEventListener('click', async () => {
     const v = list.find((x) => x.key === b.dataset.dl);
-    const bar = $(`#p-${CSS.escape(v.key)}`);
     b.disabled = true;
-    b.textContent = t('downloading') + '…';
-    bar.hidden = false;
     try {
-      await voices.download(v, (got, total) => { bar.firstElementChild.style.width = `${Math.round((got / (total || v.size || 1)) * 100)}%`; });
+      await voices.download(v);
       if (!settings().voiceByLang[c]) voices.chooseVoice(c, v.key);
-      render();
-    } catch (e) {
-      toast(`${t('error')}: ${e.message || e}`);
-      b.disabled = false;
-      b.textContent = t('retry');
-    }
+    } catch (e) { toast(`${t('error')}: ${e.message || e}`); }
+    render();
   }));
 }
 
-const nllbJob = { running: false, p: 0 };
+// Progress block for a running/failed background download.
+function jobHtml(id) {
+  const j = dl.job(id);
+  if (!j) return '';
+  const pc = Math.round((j.progress || 0) * 100);
+  return j.state === 'error'
+    ? `<div class="job err-job" data-job="${id}"><span class="small err">${t('dlFailed')}</span><button class="btn sm" data-retry="${id}">${t('retry')}</button><button class="btn sm ghost" data-stop="${id}">${t('cancel')}</button></div>`
+    : `<div class="job" data-job="${id}"><div class="row between"><span class="small"><span class="spin-dot"></span>${t('downloading')}… <b data-pc>${nf(pc)}٪</b></span><button class="btn sm ghost" data-stop="${id}">${t('cancel')}</button></div><div class="prog"><i data-bar style="width:${pc}%"></i></div><span class="small muted">${t('bgHint')}</span></div>`;
+}
+function bindJobs(root = document) {
+  $$('[data-stop]', root).forEach((b) => b.addEventListener('click', async () => { await dl.cancel(b.dataset.stop); render(); }));
+  $$('[data-retry]', root).forEach((b) => b.addEventListener('click', async () => { const j = dl.job(b.dataset.retry); await dl.start(b.dataset.retry, j.title, j.files).catch((e) => toast(`${t('error')}: ${e.message || e}`)); render(); }));
+}
+// Live progress on the Downloads screen without redrawing everything.
+let lastJobs = '';
+dl.onChange((jobs) => {
+  if (current()?.view !== 'voices') return;
+  const ids = Object.keys(jobs).sort().join(',') + Object.values(jobs).map((j) => j.state).join(',');
+  if (ids !== lastJobs) { lastJobs = ids; render(); return; }
+  for (const [id, j] of Object.entries(jobs)) {
+    const el = document.querySelector(`[data-job="${CSS.escape(id)}"]`);
+    if (!el) continue;
+    const pc = Math.round((j.progress || 0) * 100);
+    const bar = el.querySelector('[data-bar]'); if (bar) bar.style.width = pc + '%';
+    const lab = el.querySelector('[data-pc]'); if (lab) lab.textContent = nf(pc) + '٪';
+  }
+});
 async function offAiCard() {
   const body = $('#offai-body');
   if (!body) return;
-  const inst = await nllb.installed();
+  const job = dl.job('nllb');
+  const inst = !job && await nllb.installed();
   if (!$('#offai-body')) return;
-  if (nllbJob.running) {
-    body.innerHTML = `<span class="small">${t('downloading')}… ${nf(Math.round(nllbJob.p * 100))}%</span><div class="prog"><i style="width:${Math.round(nllbJob.p * 100)}%"></i></div><span class="small muted">${t('resumeHint')}</span>`;
-    return;
-  }
-  body.innerHTML = inst
-    ? `<span class="pill ok">${ICON.check}${t('installed')}</span><button class="btn sm ghost" id="offai-rm">${ICON.trash}${t('deleteVoice')}</button>`
-    : `<button class="btn teal" id="offai-dl">${ICON.down}${t('download')} (~${nf(nllb.SIZE_MB)} ${t('mb')})</button><span class="small muted">${t('offAiWifi')}</span>`;
+  body.innerHTML = job ? jobHtml('nllb')
+    : inst
+      ? `<span class="pill ok">${ICON.check}${t('installed')}</span><button class="btn sm ghost" id="offai-rm">${ICON.trash}${t('deleteVoice')}</button>`
+      : `<button class="btn teal" id="offai-dl">${ICON.down}${t('download')} (~${nf(nllb.SIZE_MB)} ${t('mb')})</button><span class="small muted">${t('offAiWifi')}</span>`;
+  bindJobs(body);
   $('#offai-dl')?.addEventListener('click', async () => {
-    nllbJob.running = true; nllbJob.p = 0; offAiCard();
-    try {
-      await nllb.download((p) => { nllbJob.p = p; const b2 = $('#offai-body .prog i'); if (b2) { b2.style.width = `${Math.round(p * 100)}%`; b2.parentElement.previousElementSibling.textContent = `${t('downloading')}… ${nf(Math.round(p * 100))}%`; } });
-      toast(t('offReady'));
-    } catch (e) { toast(`${t('error')}: ${e.message || e}`, 6000); }
-    nllbJob.running = false; offAiCard();
+    try { await nllb.download(); } catch (e) { toast(`${t('error')}: ${e.message || e}`, 6000); }
+    render();
   });
   $('#offai-rm')?.addEventListener('click', async () => { await nllb.remove(); offAiCard(); });
 }
@@ -491,6 +510,7 @@ function viewReader() {
     <header class="top">
       <button class="icon-btn" data-back aria-label="${t('back')}">${ICON.back}</button>
       <div class="top-title"><h1 dir="auto">${esc(b.title)}</h1><p id="pageinfo"></p></div>
+      <button class="pill ${s.offlineOnly ? 'dark' : 'ok'}" id="net" aria-label="${t('offlineOnly')}">${s.offlineOnly ? ICON.phone + t('offlineShort') : ICON.cloud + t('onlineShort')}</button>
       <button class="pill orange" id="mode">${esc(modeName(s.mode))}</button>
     </header>
     <div class="seg-row">
@@ -520,6 +540,7 @@ function viewReader() {
   bindNav();
   $$('[data-view]').forEach((x) => x.addEventListener('click', () => { save({ view: x.dataset.view }); keepPlaying(viewReader); }));
   $('#pre').addEventListener('click', readerMenu);
+  $('#net').addEventListener('click', () => { save({ offlineOnly: !settings().offlineOnly }); toast(settings().offlineOnly ? t('nowOffline') : t('nowOnline')); const was = reader.playing; stopPlayback(); viewReader(); if (was) setTimeout(() => startPlayback(0), 0); });
   $('#mode').addEventListener('click', modeSheet);
   $('#prev').addEventListener('click', () => turn(-1));
   $('#next').addEventListener('click', () => turn(1));
@@ -930,6 +951,7 @@ async function start() {
     import('@capacitor/app').then(({ App }) => App.addListener('backButton', () => { if ($('.audiobook')) $('.audiobook').remove(); else if ($('.sheet-wrap')) $('.sheet-wrap').remove(); else if (nav.stack.length > 1) back(); else App.minimizeApp(); })).catch(() => {});
   }
   refreshAll();
+  dl.sync();
   const up = await checkForUpdate();
   if (up.apkUrl) { toast(t('newApk'), 8000); $('#toast').onclick = () => window.open(up.apkUrl, '_blank'); }
 }
