@@ -1,6 +1,7 @@
 // Free offline translation on the phone (Google ML Kit). No AI key and no internet needed
 // once the two language packs (about 30 MB each) are downloaded.
 import { Capacitor } from '@capacitor/core';
+import * as nllb from './nllb.js';
 
 const ML = new Set('af ar be bg bn ca cs cy da de el en eo es et fa fi fr ga gl gu he hi hr ht hu id is it ja ka kn ko lt lv mk mr ms mt nl no pl pt ro ru sk sl sq sv sw ta te th tl tr uk ur vi zh'.split(' '));
 const toMl = (code) => {
@@ -80,9 +81,34 @@ function sentences(text, code) {
   return out;
 }
 
+// Rough guess of a page's language from its letters, when nothing better is available.
+function guess(text) {
+  if (/[پچژگ]/.test(text)) return 'fa';
+  if (/[\u0600-\u06FF]/.test(text)) return 'ar';
+  if (/[\u3040-\u30FF]/.test(text)) return 'ja';
+  if (/[\uAC00-\uD7AF]/.test(text)) return 'ko';
+  if (/[\u4E00-\u9FFF]/.test(text)) return 'zh';
+  if (/[\u0400-\u04FF]/.test(text)) return 'ru';
+  if (/[\u0590-\u05FF]/.test(text)) return 'he';
+  return 'en';
+}
+
 // Returns [{s, t}] like the AI translator, so the reader works the same way.
+// Uses the offline AI (NLLB) when it is downloaded, else the light ML Kit translator.
 export async function translatePageOffline({ text, source, target }) {
-  const p = await load();
+  if (await nllb.installed()) {
+    let src = source && source !== 'auto' ? source : (await detect(text)) || guess(text);
+    if (!nllb.code(src)) src = guess(text);
+    if (!nllb.code(target)) throw Object.assign(new Error('lang-not-supported'), { code: 'offline-lang' });
+    const list = sentences(text, src);
+    if (nllb.code(src) === nllb.code(target)) return list.map((s) => ({ s, t: s }));
+    const out = await nllb.translate(list, src, target);
+    return list.map((s, i) => ({ s, t: out[i] || '' })).filter((x) => x.t);
+  }
+  return translateMlkit({ text, source, target });
+}
+
+async function translateMlkit({ text, source, target }) {  const p = await load();
   if (!p) throw Object.assign(new Error('no-offline'), { code: 'no-offline' });
   let src = source && source !== 'auto' ? toMl(source) : null;
   if (!src) src = toMl(await detect(text));

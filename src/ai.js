@@ -141,12 +141,40 @@ export function pickModel(provider, ids) {
   return null;
 }
 
+// Which company a key belongs to, from how it starts.
+export function detectProvider(key) {
+  const k = key.trim();
+  if (/^AIza/.test(k)) return 'gemini';
+  if (/^sk-ant-/.test(k)) return 'claude';
+  if (/^xai-/.test(k)) return 'grok';
+  if (/^sk-/.test(k)) return 'openai';
+  return null;
+}
+
 export async function connect(provider, key) {
   const ids = await listModels(provider, key);
   const model = pickModel(provider, ids);
   const s = settings();
-  save({ provider, keys: { ...s.keys, [provider]: key }, models: { ...s.models, [provider]: model } });
+  save({
+    provider: s.provider && s.keys[s.provider] ? s.provider : provider,
+    keys: { ...s.keys, [provider]: key },
+    models: { ...s.models, [provider]: model },
+    modelLists: { ...(s.modelLists || {}), [provider]: ids.filter((m) => !/embed|tts|image|audio|vision|realtime|transcribe|moderation|dall-e|whisper|babbage|davinci/i.test(m)).slice(0, 60) },
+  });
   return model;
+}
+
+export function disconnect(provider) {
+  const s = settings();
+  const keys = { ...s.keys }; delete keys[provider];
+  save({ keys, provider: s.provider === provider ? Object.keys(keys)[0] || null : s.provider });
+}
+
+// Connected companies, the main one first.
+export function connected() {
+  const s = settings();
+  const list = Object.keys(s.keys || {}).filter((p) => PROVIDERS[p] && s.keys[p]);
+  return list.sort((a, b) => (b === s.provider) - (a === s.provider));
 }
 
 /* ---------- Prompts ---------- */
@@ -174,6 +202,15 @@ function instructions(mode, target, source) {
   ].join('\n');
 }
 
+// An answer that was cut off (or is not valid JSON) for a page that has text means: try the page in two halves.
+function checked(out, cutOff, pageText) {
+  const segs = parseSegments(out);
+  if ((cutOff || !segs.length) && pageText && pageText.trim().length > 40) {
+    if (!segs.length || cutOff) throw Object.assign(new Error('answer was cut off'), { code: 'truncated' });
+  }
+  return segs;
+}
+
 function parseSegments(text) {
   if (Array.isArray(text)) return text;
   if (typeof text !== 'string') return [];
@@ -198,41 +235,64 @@ const BACKUP = {
   grok: ['grok-3-mini'],
 };
 
-export async function translatePage(args, onRetry) {
+async function tryProvider(provider, args, onRetry) {
   const s = settings();
-  const provider = s.provider;
-  if (!provider || !s.keys[provider]) throw Object.assign(new Error('no-key'), { code: 'no-key' });
-  const first = s.models[provider] || PROVIDERS[provider].fallbackModel;
-  const models = [first, ...BACKUP[provider].filter((m) => m !== first)];
+  const chosen = s.manualModel?.[provider];
+  const best = s.models[provider] || PROVIDERS[provider].fallbackModel;
+  const models = [...new Set([chosen, best, ...BACKUP[provider]].filter(Boolean))];
   let lastErr;
   for (let mi = 0; mi < models.length; mi++) {
     const tries = mi === 0 ? 3 : 1;
     for (let k = 0; k < tries; k++) {
       try {
-        const segs = await translateWith(models[mi], args);
-        // Remember a backup model that worked, so the next pages go faster.
-        if (mi > 0) save({ models: { ...settings().models, [provider]: models[mi] } });
+        const segs = await translateWith(provider, models[mi], args);
+        if (mi > 0 && !chosen) save({ models: { ...settings().models, [provider]: models[mi] } });
         return segs;
       } catch (e) {
         lastErr = e;
+        if (e.code === 'truncated') throw e;
         const msg = String(e.message || e);
-        const notFound = /not found|does not exist|not supported|404/i.test(msg);
-        if (notFound) break; // try the next model
-        if (!BUSY.test(msg)) throw e; // a real error (bad key etc.)
+        if (/not found|does not exist|not supported|404/i.test(msg)) break;
+        if (!BUSY.test(msg)) throw e;
         onRetry?.(models[mi]);
         if (k < tries - 1) await sleep(2000 * (k + 1) + Math.random() * 800);
       }
     }
   }
-  const err = new Error(String(lastErr?.message || lastErr));
-  err.code = 'busy';
-  throw err;
+  throw Object.assign(new Error(String(lastErr?.message || lastErr)), { code: 'busy' });
 }
 
-async function translateWith(model, { text, imageB64, mode, target, source }) {
-  const s = settings();
-  const provider = s.provider;
-  const key = s.keys[provider];
+// Halves of a page, cut at a paragraph or sentence end near the middle.
+function halves(text) {
+  const mid = Math.floor(text.length / 2);
+  let cut = text.lastIndexOf('\n', mid + 200);
+  if (cut < mid - 400) cut = text.slice(0, mid + 150).search(/[.!?؟。][^.!?؟。]*$/) + 1;
+  if (cut <= 0 || cut >= text.length) cut = mid;
+  return [text.slice(0, cut), text.slice(cut)];
+}
+
+export async function translatePage(args, onRetry, depth = 0) {
+  const list = connected();
+  if (!list.length) throw Object.assign(new Error('no-key'), { code: 'no-key' });
+  let firstErr;
+  for (const provider of list) {
+    try {
+      return await tryProvider(provider, args, onRetry);
+    } catch (e) {
+      if (e.code === 'truncated' && args.text && args.text.length > 300 && depth < 3) {
+        const [a, b] = halves(args.text);
+        const one = await translatePage({ ...args, text: a }, onRetry, depth + 1);
+        const two = await translatePage({ ...args, text: b }, onRetry, depth + 1);
+        return [...one, ...two];
+      }
+      firstErr ||= e;
+    }
+  }
+  throw firstErr;
+}
+
+async function translateWith(provider, model, { text, imageB64, mode, target, source }) {
+  const key = settings().keys[provider];
   const sys = instructions(mode, target, source);
   const userText = text && text.trim().length > 20
     ? `PAGE TEXT:\n${text}`
@@ -247,8 +307,8 @@ async function translateWith(model, { text, imageB64, mode, target, source }) {
       data: { system_instruction: { parts: [{ text: sys }] }, contents: [{ role: 'user', parts }], generationConfig: { temperature: 0.3, responseMimeType: 'application/json' } },
     });
     if (r.status !== 200) throw new Error(errText(r));
-    const out = (r.data.candidates?.[0]?.content?.parts || []).map((p) => p.text || '').join('');
-    return parseSegments(out);
+    const c = r.data.candidates?.[0];
+    return checked((c?.content?.parts || []).map((p) => p.text || '').join(''), c?.finishReason === 'MAX_TOKENS', text);
   }
   if (provider === 'claude') {
     const content = [{ type: 'text', text: userText }];
@@ -259,7 +319,7 @@ async function translateWith(model, { text, imageB64, mode, target, source }) {
       data: { model, max_tokens: 8000, system: sys, messages: [{ role: 'user', content }] },
     });
     if (r.status !== 200) throw new Error(errText(r));
-    return parseSegments((r.data.content || []).map((c) => c.text || '').join(''));
+    return checked((r.data.content || []).map((c) => c.text || '').join(''), r.data.stop_reason === 'max_tokens', text);
   }
   const base = provider === 'grok' ? 'https://api.x.ai/v1' : 'https://api.openai.com/v1';
   const content = [{ type: 'text', text: userText }];
@@ -270,5 +330,5 @@ async function translateWith(model, { text, imageB64, mode, target, source }) {
     data: { model, messages: [{ role: 'system', content: sys }, { role: 'user', content }] },
   });
   if (r.status !== 200) throw new Error(errText(r));
-  return parseSegments(r.data.choices?.[0]?.message?.content || '');
+  return checked(r.data.choices?.[0]?.message?.content || '', r.data.choices?.[0]?.finish_reason === 'length', text);
 }

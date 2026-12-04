@@ -1,6 +1,6 @@
 # 1001 Languages · هزار و یک زبان
 
-An Android app by **Astrolab** (developer: Mohammad Reza Samadian) that opens PDF and EPUB books in any language, translates each page with the reader's own AI key (Gemini, Claude, ChatGPT or Grok) and reads it aloud offline with Piper voices.
+An Android app by **MAGI Labs** (developer: Mohammad Reza Samadian) that opens PDF and EPUB books in any language, translates each page with the reader's own AI key (Gemini, Claude, ChatGPT or Grok) and reads it aloud offline with Piper voices.
 
 ## How it is built
 - `src/` – the app (plain JavaScript), bundled by `scripts/build.mjs` into `www/`.

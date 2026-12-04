@@ -10,3 +10,5 @@ www/version.json
 dist/
 *.log
 *.whl
+www/nllb-worker.js
+www/models/

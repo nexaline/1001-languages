@@ -1,11 +1,12 @@
-// 1001 Languages — by Astrolab. Developer: Mohammad Reza Samadian.
+// 1001 Languages — by MAGI Labs. Developer: Mohammad Reza Samadian.
 import { Capacitor } from '@capacitor/core';
 import { KeepAwake } from '@capacitor-community/keep-awake';
 import { t, setUiLang, uiLang, nf } from './i18n.js';
 import { LANGUAGES, AUTO, lang, isRtl } from './languages.js';
 import { books, cache, settings, save } from './store.js';
 import { openDoc } from './docs.js';
-import { PROVIDERS, connect, translatePage } from './ai.js';
+import { PROVIDERS, connect, translatePage, detectProvider, disconnect, connected } from './ai.js';
+import * as nllb from './nllb.js';
 import * as voices from './voices.js';
 import * as tts from './tts.js';
 import { APP_VERSION, checkForUpdate } from './updater.js';
@@ -33,6 +34,8 @@ const ICON = {
   down: '<svg viewBox="0 0 24 24" class="ic"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></svg>',
   ext: '<svg viewBox="0 0 24 24" class="ic"><path d="M14 4h6v6M20 4l-9 9M18 14v5H5V6h5"/></svg>',
   moon: '<svg viewBox="0 0 24 24" class="ic"><path d="M20 14A8 8 0 1 1 10 4a6 6 0 0 0 10 10z"/></svg>',
+  more: '<svg viewBox="0 0 24 24" class="ic fill"><circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/></svg>',
+  key: '<svg viewBox="0 0 24 24" class="ic"><circle cx="8" cy="15" r="4"/><path d="M11 12l9-9M17 6l3 3"/></svg>',
   trash: '<svg viewBox="0 0 24 24" class="ic"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/></svg>',
 };
 
@@ -70,7 +73,7 @@ function render() {
 
 function bottomNav(active) {
   const item = (v, icon, label) => `<button class="nav-item ${active === v ? 'on' : ''}" data-go="${v}">${icon}<span>${t(label)}</span></button>`;
-  return `<nav class="bottom-nav">${item('library', ICON.books, 'library')}${item('translate', ICON.translate, 'translate')}${item('voices', ICON.wave, 'voices')}${item('settings', ICON.gear, 'settings')}</nav>`;
+  return `<nav class="bottom-nav three">${item('library', ICON.books, 'library')}${item('voices', ICON.down, 'downloads')}${item('settings', ICON.gear, 'settings')}</nav>`;
 }
 function bindNav() {
   $$('[data-go]').forEach((b) => b.addEventListener('click', () => { nav.stack = []; go(b.dataset.go); }));
@@ -93,7 +96,7 @@ function toast(msg, ms = 3500) {
 /* ---------------- welcome ---------------- */
 function viewWelcome() {
   app.innerHTML = `<section class="screen welcome">
-    <img src="img/lockup.svg" alt="Astrolab" class="welcome-logo">
+    <img src="img/icon-192.png" alt="" class="welcome-logo">
     <h1>${t('appName')}</h1><p class="muted">${t('tagline')}</p>
     <h2>${t('welcomeLang')}</h2>
     <label class="search">${ICON.search}<input id="q" placeholder="${t('searchLang')}"></label>
@@ -179,8 +182,7 @@ async function importBook(file) {
 function viewTranslate() {
   const s = settings();
   const bookSource = reader.book?.source || s.source;
-  app.innerHTML = `<section class="screen has-nav">
-    <h1 class="page-title">${t('translate')}</h1>
+  app.innerHTML = `<section class="screen">${header(t('translate'))}
     <div class="row gap">
       <button class="lang-chip" id="src"><span class="muted small">${t('from')}</span><b>${langLabel(bookSource)}</b></button>
       <button class="icon-btn dark" id="swap" aria-label="swap">${ICON.swap}</button>
@@ -190,7 +192,6 @@ function viewTranslate() {
     <div class="modes">${MODES.map((m) => `<button class="mode ${s.mode === m.id ? 'on' : ''}" data-mode="${m.id}"><span class="mode-ic ${m.tone}">${m.icon}</span><span><b>${esc(modeName(m.id))}</b><span class="muted small">${modeDesc(m.id)}</span></span></button>`).join('')}</div>
     <button class="note" id="prov">${s.provider ? `${t('aiTitle')}: <b>${PROVIDERS[s.provider].name}</b>` : t('needKey')}</button>
     ${reader.book ? `<button class="btn primary block" id="start">${t('startReading')}</button>` : ''}
-    ${bottomNav('translate')}
   </section>`;
   bindNav();
   $('#src').addEventListener('click', () => go('langs', { kind: 'source' }));
@@ -235,24 +236,49 @@ function viewLangs({ kind }) {
 /* ---------------- AI providers ---------------- */
 function viewAi({ first } = {}) {
   const s = settings();
+  const list = connected();
   const row = (id) => {
     const p = PROVIDERS[id];
-    const on = s.provider === id && s.keys[id];
-    return `<button class="prov ${on ? 'on' : ''}" data-prov="${id}">
+    const models = (s.modelLists || {})[id] || [];
+    const manual = (s.manualModel || {})[id] || '';
+    return `<div class="prov on">
       <span class="prov-ic ${id}">${p.letter}</span>
-      <span class="grow"><b>${p.name}</b> <span class="muted small">· ${p.company}</span><br><span class="small ${p.free ? 'teal' : 'muted'}">${p.free ? t('freeStart') : t('paid')}</span></span>
-      ${on ? `<span class="pill ok">${ICON.check}${t('connected')}</span>` : `<span class="pill dark">${t('guide')}</span>`}
-    </button>`;
+      <div class="grow col">
+        <span><b>${p.name}</b> ${id === s.provider ? `<span class="pill ok">${t('mainAi')}</span>` : ''}</span>
+        <label class="small muted">${t('model')}
+          <select data-model="${id}" dir="ltr"><option value="">${t('autoModel')} (${esc(s.models[id] || '')})</option>${models.map((m) => `<option ${m === manual ? 'selected' : ''}>${esc(m)}</option>`).join('')}</select>
+        </label>
+        <div class="row gap">${id !== s.provider ? `<button class="btn sm" data-main="${id}">${t('makeMain')}</button>` : ''}<button class="btn sm ghost" data-rm="${id}">${t('removeKey')}</button></div>
+      </div>
+    </div>`;
   };
-  app.innerHTML = `<section class="screen">${first ? '' : header(t('aiTitle'))}
-    ${first ? `<h1 class="page-title">${t('aiTitle')}</h1>` : ''}
-    <p class="muted">${t('aiIntro')}</p>
-    <div class="provs">${Object.keys(PROVIDERS).map(row).join('')}</div>
+  app.innerHTML = `<section class="screen">${first ? `<h1 class="page-title">${t('aiTitle')}</h1>` : header(t('aiTitle'))}
+    <div class="key-box">
+      <label class="small muted" for="key">${t('pasteAnyKey')}</label>
+      <div class="row gap"><input id="key" dir="ltr" autocomplete="off" spellcheck="false" placeholder="AIza… / sk-… / sk-ant-… / xai-…"><button class="btn sm" id="paste">${t('paste')}</button></div>
+      <p class="small" id="msg"></p>
+      <button class="btn primary block" id="add">${t('test')}</button>
+    </div>
+    ${list.length ? `<h3>${t('connectedAis')}</h3><div class="provs">${list.map(row).join('')}</div><p class="muted small">${t('multiHint')}</p>` : ''}
+    <h3>${t('howGetKey')}</h3>
+    <div class="row gap wrap">${Object.keys(PROVIDERS).map((id) => `<button class="btn sm" data-guide="${id}"><span class="prov-ic mini ${id}">${PROVIDERS[id].letter}</span>${PROVIDERS[id].name}${PROVIDERS[id].free ? ` · <span class="teal">${t('free')}</span>` : ''}</button>`).join('')}</div>
     <p class="muted small center">${t('keyLocal')}</p>
     ${first ? `<button class="btn ghost block" id="skip">${t('skip')}</button>` : ''}
   </section>`;
   bindNav();
-  $$('[data-prov]').forEach((b) => b.addEventListener('click', () => go('guide', { id: b.dataset.prov })));
+  $('#paste').addEventListener('click', async () => { try { $('#key').value = (await navigator.clipboard.readText()).trim(); } catch { $('#key').focus(); } });
+  $('#add').addEventListener('click', async () => {
+    const key = $('#key').value.trim();
+    const id = detectProvider(key);
+    const msg = $('#msg');
+    if (!id) { msg.textContent = t('unknownKey'); msg.className = 'small err'; return; }
+    msg.textContent = `${PROVIDERS[id].name} · ${t('testing')}`; msg.className = 'small muted';
+    try { const model = await connect(id, key); toast(`${PROVIDERS[id].name}: ${t('keyOk')} (${model})`); render(); } catch (e) { msg.textContent = `${t('keyBad')} — ${e.message || e}`; msg.className = 'small err'; }
+  });
+  $$('[data-model]').forEach((el) => el.addEventListener('change', () => save({ manualModel: { ...(settings().manualModel || {}), [el.dataset.model]: el.value } })));
+  $$('[data-main]').forEach((b) => b.addEventListener('click', () => { save({ provider: b.dataset.main }); render(); }));
+  $$('[data-rm]').forEach((b) => b.addEventListener('click', () => { disconnect(b.dataset.rm); render(); }));
+  $$('[data-guide]').forEach((b) => b.addEventListener('click', () => go('guide', { id: b.dataset.guide })));
   $('#skip')?.addEventListener('click', () => { nav.stack = []; go('library'); });
 }
 
@@ -268,7 +294,6 @@ function viewGuide({ id }) {
       <div class="row gap"><input id="key" dir="ltr" autocomplete="off" spellcheck="false" placeholder="${p.keyPrefix}…" value="${esc(s.keys[id] || '')}"><button class="btn sm" id="paste">${t('paste')}</button></div>
       <p class="small" id="msg"></p>
       <button class="btn primary block" id="save">${t('test')}</button>
-      ${s.keys[id] ? `<button class="btn ghost block" id="rm">${t('removeKey')}</button>` : ''}
     </div>
   </section>`;
   bindNav();
@@ -285,16 +310,11 @@ function viewGuide({ id }) {
       const model = await connect(id, key);
       $('#msg').textContent = `${t('keyOk')} (${model})`;
       $('#msg').className = 'small teal';
-      setTimeout(() => { nav.stack = [{ view: 'library', params: {} }]; if (reader.book) go('reader', { id: reader.book.id }); else render(); }, 900);
+      setTimeout(back, 900);
     } catch (e) {
       $('#msg').textContent = `${t('keyBad')} — ${e.message || e}`;
       $('#msg').className = 'small err';
     }
-  });
-  $('#rm')?.addEventListener('click', () => {
-    const keys = { ...s.keys }; delete keys[id];
-    save({ keys, provider: s.provider === id ? Object.keys(keys)[0] || null : s.provider });
-    render();
   });
 }
 
@@ -321,14 +341,21 @@ async function viewVoices({ code } = {}) {
   if (my !== renderId) return;
   const tabs = [...new Set([s.target, 'fa', 'en'])];
   app.innerHTML = `<section class="screen has-nav">
-    <h1 class="page-title">${t('voices')}</h1>
-    <p class="muted">${t('voicesIntro')}</p>
+    <h1 class="page-title">${t('downloads')}</h1>
+    <div class="card" id="offai">
+      <h3>${t('offAiTitle')}</h3>
+      <p class="small muted">${t('offAiIntro')}</p>
+      <div id="offai-body" class="col"></div>
+    </div>
+    <h3>${t('voices')}</h3>
+    <p class="muted small">${t('voicesIntro')}</p>
     <div class="tabs">${tabs.map((x) => `<button class="tab ${x === c ? 'on' : ''}" data-tab="${x}">${langLabel(x)}</button>`).join('')}<button class="tab ${!tabs.includes(c) ? 'on' : ''}" id="other">${t('otherLanguages')}</button></div>
     ${rows.length ? `<div class="voices">${rows.join('')}</div>` : `<p class="empty">${t('noVoiceForLang')}</p>`}
     <p class="small muted">${t('lowerQualityHint')} ${t('resumeHint')}</p>
     ${bottomNav('voices')}
   </section>`;
   bindNav();
+  offAiCard();
   $$('[data-tab]').forEach((b) => b.addEventListener('click', () => go('voices', { code: b.dataset.tab }, true)));
   $('#other').addEventListener('click', () => pickLangThen((code2) => go('voices', { code: code2 }, true)));
   $$('[data-use]').forEach((b) => b.addEventListener('click', () => { voices.chooseVoice(c, b.dataset.use); render(); }));
@@ -350,6 +377,30 @@ async function viewVoices({ code } = {}) {
       b.textContent = t('retry');
     }
   }));
+}
+
+const nllbJob = { running: false, p: 0 };
+async function offAiCard() {
+  const body = $('#offai-body');
+  if (!body) return;
+  const inst = await nllb.installed();
+  if (!$('#offai-body')) return;
+  if (nllbJob.running) {
+    body.innerHTML = `<span class="small">${t('downloading')}… ${nf(Math.round(nllbJob.p * 100))}%</span><div class="prog"><i style="width:${Math.round(nllbJob.p * 100)}%"></i></div><span class="small muted">${t('resumeHint')}</span>`;
+    return;
+  }
+  body.innerHTML = inst
+    ? `<span class="pill ok">${ICON.check}${t('installed')}</span><button class="btn sm ghost" id="offai-rm">${ICON.trash}${t('deleteVoice')}</button>`
+    : `<button class="btn teal" id="offai-dl">${ICON.down}${t('download')} (~${nf(nllb.SIZE_MB)} ${t('mb')})</button><span class="small muted">${t('offAiWifi')}</span>`;
+  $('#offai-dl')?.addEventListener('click', async () => {
+    nllbJob.running = true; nllbJob.p = 0; offAiCard();
+    try {
+      await nllb.download((p) => { nllbJob.p = p; const b2 = $('#offai-body .prog i'); if (b2) { b2.style.width = `${Math.round(p * 100)}%`; b2.parentElement.previousElementSibling.textContent = `${t('downloading')}… ${nf(Math.round(p * 100))}%`; } });
+      toast(t('offReady'));
+    } catch (e) { toast(`${t('error')}: ${e.message || e}`, 6000); }
+    nllbJob.running = false; offAiCard();
+  });
+  $('#offai-rm')?.addEventListener('click', async () => { await nllb.remove(); offAiCard(); });
 }
 
 function pickLangThen(fn) {
@@ -376,7 +427,7 @@ function viewSettings() {
     <h1 class="page-title">${t('settings')}</h1>
     <div class="card">
       <h3>${t('aiTitle')}</h3>
-      <button class="row-btn" id="ai"><span>${s.provider ? `${PROVIDERS[s.provider].name} · ${esc(s.models[s.provider] || '')}` : t('connectAi')}</span>${ICON.back.replace('flip', '')}</button>
+      <button class="row-btn" id="ai"><span>${connected().length ? connected().map((p) => PROVIDERS[p].name).join(' · ') : t('connectAi')}</span>${ICON.back.replace('flip', '')}</button>
     </div>
     <div class="card">
       <h3>${t('theme')}</h3>
@@ -386,8 +437,8 @@ function viewSettings() {
       <div class="row between"><span>${t('uiLanguage')}</span><span class="row gap"><button class="btn sm ${uiLang() === 'fa' ? 'primary' : ''}" data-ui="fa">فارسی</button><button class="btn sm ${uiLang() === 'en' ? 'primary' : ''}" data-ui="en">English</button></span></div>
     </div>
     <div class="about">
-      <img src="img/lockup.svg" alt="Astrolab" class="about-logo">
-      <p>${t('madeBy')} <b>Astrolab</b></p>
+      <div class="magi" dir="ltr">MAGI<span>LABS</span></div>
+      <p>${t('madeBy')} <b>MAGI Labs</b></p>
       <p class="muted">${t('developer')}: ${t('devName')}</p>
       <p class="small muted">${t('version')} ${esc(APP_VERSION)} · ${t('autoUpdate')}</p>
     </div>
@@ -442,10 +493,7 @@ function viewReader() {
     </header>
     <div class="seg-row">
       <div class="seg">${['original', 'translation', 'split'].map((x) => `<button data-view="${x}" class="${v === x ? 'on' : ''}">${t({ original: 'viewOriginal', translation: 'viewTranslation', split: 'viewSplit' }[x])}</button>`).join('')}</div>
-      <button class="chip ${s.subtitles ? 'on' : ''}" id="sub" title="${t('subtitles')}">CC</button>
-      <button class="chip ${s.highlight ? 'on' : ''}" id="hl" title="${t('highlightOriginal')}">Aa</button>
-      <button class="chip" id="book" title="${t('audiobook')}">${ICON.moon}</button>
-      <button class="chip" id="pre" title="${t('preTitle')}">${ICON.down}</button>
+      <button class="chip" id="pre" aria-label="${t('moreOptions')}">${ICON.more}</button>
     </div>
     <div class="stage">
       <div class="orig" id="orig"></div>
@@ -469,10 +517,7 @@ function viewReader() {
   </section>`;
   bindNav();
   $$('[data-view]').forEach((x) => x.addEventListener('click', () => { save({ view: x.dataset.view }); keepPlaying(viewReader); }));
-  $('#sub').addEventListener('click', () => { save({ subtitles: !settings().subtitles }); keepPlaying(viewReader); });
-  $('#hl').addEventListener('click', () => { save({ highlight: !settings().highlight }); keepPlaying(viewReader); });
-  $('#book').addEventListener('click', audiobook);
-  $('#pre').addEventListener('click', prefetchSheet);
+  $('#pre').addEventListener('click', readerMenu);
   $('#mode').addEventListener('click', modeSheet);
   $('#prev').addEventListener('click', () => turn(-1));
   $('#next').addEventListener('click', () => turn(1));
@@ -511,7 +556,7 @@ function turn(d) {
 const keyBase = (b, i) => { const s = settings(); return `${b.id}|${i}|${s.target}|${b.source || 'auto'}`; };
 const aiKey = (b, i) => { const s = settings(); return `${keyBase(b, i)}|${s.mode}|${s.provider || 'none'}`; };
 const offKey = (b, i) => `${keyBase(b, i)}|offline`;
-const hasAi = () => { const s = settings(); return !!(s.provider && s.keys[s.provider]); };
+const hasAi = () => connected().length > 0;
 const tag = (segs, offline) => { segs.offline = offline; return segs; };
 
 // AI translation if we can; otherwise (no key, no internet, AI failing) the free offline one.
@@ -627,7 +672,7 @@ function preBadge() {
   if (!el) return;
   const on = pre.running && reader.book && pre.bookId === reader.book.id;
   el.classList.toggle('on', on);
-  el.innerHTML = on ? `${ICON.down}<small>${nf(pre.done)}/${nf(pre.to - pre.from + 1)}</small>` : ICON.down;
+  el.innerHTML = on ? `${ICON.down}<small>${nf(pre.done)}/${nf(pre.to - pre.from + 1)}</small>` : ICON.more;
 }
 
 async function prefetchSheet() {
@@ -646,7 +691,8 @@ async function prefetchSheet() {
     ${opt('50', t('preNext50'), t('preNextSub'))}
     ${opt('all', t('preAll'), `${nf(n)} ${t('prePages')}`)}
     <h3>${t('offTitle')}</h3>
-    <p class="muted small">${canOff ? t('offIntro') : t('offNeedsApk')}</p>
+    <p class="muted small">${t('offAiHint')}</p>
+    ${canOff ? `<p class="muted small">${t('offIntro')}</p>` : ''}
     ${canOff ? `<button class="btn block outline" id="offpack">${ICON.down}${t('offDownload')} (${lang(b.source === 'auto' ? 'en' : b.source).name} + ${lang(s.target).name})</button><p class="small muted" id="offmsg"></p>` : ''}
   </div>`;
   document.body.append(sheet);
@@ -819,6 +865,29 @@ function stopPlayback() {
 function togglePlay() { if (reader.playing) stopPlayback(); else startPlayback(reader.idx); }
 function setPlayIcon() {
   for (const id of ['#play', '#ab-play']) { const el = $(id); if (el) el.innerHTML = reader.playing ? ICON.pause : ICON.play; }
+}
+
+function readerMenu() {
+  const s = settings();
+  const sheet = document.createElement('div');
+  sheet.className = 'sheet-wrap';
+  const sw = (id, label, on) => `<label class="row between menu-row"><span>${label}</span><input type="checkbox" class="switch" id="${id}" ${on ? 'checked' : ''}></label>`;
+  sheet.innerHTML = `<div class="sheet">
+    <button class="menu-item" id="m-mode">${ICON.translate}<span class="grow"><b>${t('howTranslate')}</b><br><span class="small muted">${esc(modeName(s.mode))} · ${langLabel(reader.book.source || 'auto')} ← ${langLabel(s.target)}</span></span></button>
+    <button class="menu-item" id="m-pre">${ICON.down}<span class="grow"><b>${t('preTitle')}</b><br><span class="small muted">${t('preShort')}</span></span></button>
+    <button class="menu-item" id="m-book">${ICON.moon}<span class="grow"><b>${t('audiobook')}</b><br><span class="small muted">${t('audiobookShort')}</span></span></button>
+    ${sw('m-sub', t('subtitles'), s.subtitles)}
+    ${sw('m-hl', t('highlightOriginal'), s.highlight)}
+    ${sw('m-turn', t('autoTurn'), s.autoTurn)}
+  </div>`;
+  document.body.append(sheet);
+  sheet.addEventListener('click', (e) => { if (e.target === sheet) sheet.remove(); });
+  $('#m-mode', sheet).addEventListener('click', () => { sheet.remove(); modeSheet(); });
+  $('#m-pre', sheet).addEventListener('click', () => { sheet.remove(); prefetchSheet(); });
+  $('#m-book', sheet).addEventListener('click', () => { sheet.remove(); audiobook(); });
+  $('#m-sub', sheet).addEventListener('change', (e) => { save({ subtitles: e.target.checked }); const el = $('#subtitle'); if (el) el.hidden = !(e.target.checked && settings().view === 'original'); });
+  $('#m-hl', sheet).addEventListener('change', (e) => { save({ highlight: e.target.checked }); if (!e.target.checked) reader.orig?.highlight(null); });
+  $('#m-turn', sheet).addEventListener('change', (e) => save({ autoTurn: e.target.checked }));
 }
 
 function modeSheet() {

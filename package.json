@@ -1,13 +1,13 @@
 {
   "name": "1001-languages",
   "version": "1.0.0",
-  "description": "1001 Languages — read any book aloud, translated into your language. By Astrolab.",
+  "description": "1001 Languages — read any book aloud, translated into your language. By MAGI Labs.",
   "scripts": {
     "build": "node scripts/build.mjs",
     "serve": "python3 -m http.server 8765 --directory www"
   },
   "keywords": [],
-  "author": "Mohammad Reza Samadian (Astrolab)",
+  "author": "Mohammad Reza Samadian (MAGI Labs)",
   "license": "UNLICENSED",
   "dependencies": {
     "@capacitor-community/keep-awake": "^8.0.1",

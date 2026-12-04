@@ -16,11 +16,11 @@ mkdirSync('www/piper', { recursive: true });
 mkdirSync('www/fonts', { recursive: true });
 
 await build({
-  entryPoints: ['src/main.js'],
+  entryPoints: { app: 'src/main.js', 'nllb-worker': 'src/nllb-worker.js' },
   bundle: true,
   format: 'esm',
   target: ['chrome100'],
-  outfile: 'www/app.js',
+  outdir: 'www',
   minify: true,
   sourcemap: false,
   define: {

@@ -79,7 +79,7 @@ jobs:
           done
           ORT=node_modules/@huggingface/transformers/node_modules/onnxruntime-web/dist
           [ -d "$ORT" ] || ORT=node_modules/onnxruntime-web/dist
-          for f in ort-wasm-simd-threaded.jsep.mjs ort-wasm-simd-threaded.jsep.wasm; do
+          for f in ort-wasm-simd-threaded.asyncify.mjs ort-wasm-simd-threaded.asyncify.wasm; do
             name="tfrt--$f"
             if echo "$existing" | grep -qx "$name"; then continue; fi
             cp "$ORT/$f" "mdl/$name"
