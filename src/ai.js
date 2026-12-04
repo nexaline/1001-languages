@@ -8,7 +8,7 @@ export const PROVIDERS = {
     name: 'Gemini', company: 'Google', free: true, letter: 'G',
     keyUrl: 'https://aistudio.google.com/apikey',
     keyPrefix: 'AIza',
-    fallbackModel: 'gemini-2.5-flash',
+    fallbackModel: 'gemini-flash-latest',
     guide: {
       fa: [
         'دکمهٔ «باز کردن صفحهٔ کلید» را بزن.',
@@ -228,31 +228,69 @@ const BUSY = /high demand|overloaded|unavailable|try again|rate limit|resource.?
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // Other models to try when the chosen one is busy.
-const BACKUP = {
-  gemini: ['gemini-2.5-flash', 'gemini-flash-latest', 'gemini-2.5-flash-lite', 'gemini-flash-lite-latest', 'gemini-2.0-flash'],
-  claude: ['claude-haiku-4-5'],
-  openai: ['gpt-4o-mini', 'gpt-4.1-mini'],
-  grok: ['grok-3-mini'],
-};
+// Backup models: taken from the key's own up-to-date model list (newest first), plus "latest" aliases.
+const ALIASES = { gemini: ['gemini-flash-latest', 'gemini-flash-lite-latest'], claude: [], openai: ['gpt-4o-mini'], grok: [] };
+function backups(provider) {
+  const ids = (settings().modelLists || {})[provider] || [];
+  const newest = (re, avoid = /preview|exp|tts|image|audio|live|embed|vision|realtime|search|codex|thinking/i) => ids.filter((m) => re.test(m) && !avoid.test(m)).sort((x, y) => ver(y) - ver(x));
+  const byProvider = {
+    gemini: [...newest(/^gemini-[\d.]+-flash$/), ...newest(/^gemini-[\d.]+-flash-lite$/), ...newest(/flash/, /tts|image|audio|live|embed/)],
+    claude: [...newest(/haiku/, /^$/), ...newest(/sonnet/, /^$/)],
+    openai: newest(/^gpt-[\d.o]+(-mini)?$/),
+    grok: newest(/^grok/, /image|vision|code/),
+  };
+  return [...byProvider[provider] || [], ...ALIASES[provider]].slice(0, 6);
+}
+const GONE = /no longer available|deprecated|retired|not found|does not exist|not supported|unsupported|404/i;
+
+// Refreshes a provider's model list (once a day, or when a model has been retired).
+export async function refreshModels(provider, force = false) {
+  const s = settings();
+  const key = s.keys[provider];
+  if (!key) return;
+  const at = (s.modelsCheckedAt || {})[provider] || 0;
+  if (!force && Date.now() - at < 24 * 3600 * 1000) return;
+  try {
+    const ids = await listModels(provider, key);
+    const cur = settings();
+    const best = pickModel(provider, ids);
+    save({
+      models: { ...cur.models, [provider]: best },
+      modelLists: { ...(cur.modelLists || {}), [provider]: ids.filter((m) => !/embed|tts|image|audio|vision|realtime|transcribe|moderation|dall-e|whisper|babbage|davinci/i.test(m)).slice(0, 60) },
+      modelsCheckedAt: { ...(cur.modelsCheckedAt || {}), [provider]: Date.now() },
+      // a manually chosen model that no longer exists goes back to automatic
+      manualModel: { ...(cur.manualModel || {}), [provider]: ids.includes((cur.manualModel || {})[provider]) ? cur.manualModel[provider] : '' },
+    });
+  } catch { /* offline or key problem: keep what we have */ }
+}
+
+export async function refreshAll() {
+  for (const p of connected()) await refreshModels(p);
+}
+
 
 async function tryProvider(provider, args, onRetry) {
   const s = settings();
   const chosen = s.manualModel?.[provider];
   const best = s.models[provider] || PROVIDERS[provider].fallbackModel;
-  const models = [...new Set([chosen, best, ...BACKUP[provider]].filter(Boolean))];
+  const models = [...new Set([chosen, best, ...backups(provider)].filter(Boolean))];
+  let refreshed = false;
   let lastErr;
   for (let mi = 0; mi < models.length; mi++) {
     const tries = mi === 0 ? 3 : 1;
     for (let k = 0; k < tries; k++) {
       try {
         const segs = await translateWith(provider, models[mi], args);
-        if (mi > 0 && !chosen) save({ models: { ...settings().models, [provider]: models[mi] } });
         return segs;
       } catch (e) {
         lastErr = e;
         if (e.code === 'truncated') throw e;
         const msg = String(e.message || e);
-        if (/not found|does not exist|not supported|404/i.test(msg)) break;
+        if (GONE.test(msg)) {
+          // Google/OpenAI retired this model: get the fresh list once, then go on to the next model.
+          if (!refreshed) { refreshed = true; await refreshModels(provider, true); }
+          break;
+        }
         if (!BUSY.test(msg)) throw e;
         onRetry?.(models[mi]);
         if (k < tries - 1) await sleep(2000 * (k + 1) + Math.random() * 800);

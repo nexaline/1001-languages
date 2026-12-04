@@ -5,7 +5,7 @@ import { t, setUiLang, uiLang, nf } from './i18n.js';
 import { LANGUAGES, AUTO, lang, isRtl } from './languages.js';
 import { books, cache, settings, save } from './store.js';
 import { openDoc } from './docs.js';
-import { PROVIDERS, connect, translatePage, detectProvider, disconnect, connected } from './ai.js';
+import { PROVIDERS, connect, translatePage, detectProvider, disconnect, connected, refreshAll } from './ai.js';
 import * as nllb from './nllb.js';
 import * as voices from './voices.js';
 import * as tts from './tts.js';
@@ -433,6 +433,7 @@ function viewSettings() {
       <h3>${t('theme')}</h3>
       <div class="row gap wrap">${['light', 'night', 'paper'].map((th) => `<button class="theme-dot ${th} ${s.theme === th ? 'on' : ''}" data-theme="${th}"><span></span>${t('theme' + th[0].toUpperCase() + th.slice(1))}</button>`).join('')}</div>
       <div class="row between"><span>${t('fontSize')}</span><span class="row gap"><button class="btn sm" id="fsdown">A-</button><b>${nf(s.fontSize)}</b><button class="btn sm" id="fsup">A+</button></span></div>
+      <div class="row between"><span>${t('offlineOnly')}</span><input type="checkbox" class="switch" id="offonly" ${s.offlineOnly ? 'checked' : ''}></div>
       <div class="row between"><span>${t('autoTurn')}</span><input type="checkbox" class="switch" id="autoturn" ${s.autoTurn ? 'checked' : ''}></div>
       <div class="row between"><span>${t('uiLanguage')}</span><span class="row gap"><button class="btn sm ${uiLang() === 'fa' ? 'primary' : ''}" data-ui="fa">فارسی</button><button class="btn sm ${uiLang() === 'en' ? 'primary' : ''}" data-ui="en">English</button></span></div>
     </div>
@@ -450,6 +451,7 @@ function viewSettings() {
   $('#fsdown').addEventListener('click', () => { save({ fontSize: Math.max(14, s.fontSize - 1) }); applyLook(); render(); });
   $('#fsup').addEventListener('click', () => { save({ fontSize: Math.min(30, s.fontSize + 1) }); applyLook(); render(); });
   $('#autoturn').addEventListener('change', (e) => save({ autoTurn: e.target.checked }));
+  $('#offonly').addEventListener('change', (e) => save({ offlineOnly: e.target.checked }));
   $$('[data-ui]').forEach((b) => b.addEventListener('click', () => { save({ uiLang: b.dataset.ui }); setUiLang(b.dataset.ui); render(); }));
 }
 
@@ -562,11 +564,11 @@ const tag = (segs, offline) => { segs.offline = offline; return segs; };
 // AI translation if we can; otherwise (no key, no internet, AI failing) the free offline one.
 async function segmentsFor(i, { book = reader.book, doc = reader.doc, aiOnly = false, quiet = false } = {}) {
   const s = settings();
-  const hit = await cache.get(aiKey(book, i));
+  const hit = s.offlineOnly ? null : await cache.get(aiKey(book, i));
   if (hit) return tag(hit, false);
   const text = await doc.getText(i);
   let aiErr = null;
-  if (hasAi() && navigator.onLine) {
+  if (hasAi() && navigator.onLine && !s.offlineOnly) {
     try {
       let image = null;
       if (text.trim().length < 20) {
@@ -876,6 +878,7 @@ function readerMenu() {
     <button class="menu-item" id="m-mode">${ICON.translate}<span class="grow"><b>${t('howTranslate')}</b><br><span class="small muted">${esc(modeName(s.mode))} · ${langLabel(reader.book.source || 'auto')} ← ${langLabel(s.target)}</span></span></button>
     <button class="menu-item" id="m-pre">${ICON.down}<span class="grow"><b>${t('preTitle')}</b><br><span class="small muted">${t('preShort')}</span></span></button>
     <button class="menu-item" id="m-book">${ICON.moon}<span class="grow"><b>${t('audiobook')}</b><br><span class="small muted">${t('audiobookShort')}</span></span></button>
+    ${sw('m-off', t('offlineOnly'), s.offlineOnly)}
     ${sw('m-sub', t('subtitles'), s.subtitles)}
     ${sw('m-hl', t('highlightOriginal'), s.highlight)}
     ${sw('m-turn', t('autoTurn'), s.autoTurn)}
@@ -888,6 +891,7 @@ function readerMenu() {
   $('#m-sub', sheet).addEventListener('change', (e) => { save({ subtitles: e.target.checked }); const el = $('#subtitle'); if (el) el.hidden = !(e.target.checked && settings().view === 'original'); });
   $('#m-hl', sheet).addEventListener('change', (e) => { save({ highlight: e.target.checked }); if (!e.target.checked) reader.orig?.highlight(null); });
   $('#m-turn', sheet).addEventListener('change', (e) => save({ autoTurn: e.target.checked }));
+  $('#m-off', sheet).addEventListener('change', (e) => { save({ offlineOnly: e.target.checked }); sheet.remove(); const was = reader.playing; stopPlayback(); loadPage(reader.page).then(() => was && startPlayback(0)); });
 }
 
 function modeSheet() {
@@ -925,6 +929,7 @@ async function start() {
   if (Capacitor.isNativePlatform()) {
     import('@capacitor/app').then(({ App }) => App.addListener('backButton', () => { if ($('.audiobook')) $('.audiobook').remove(); else if ($('.sheet-wrap')) $('.sheet-wrap').remove(); else if (nav.stack.length > 1) back(); else App.minimizeApp(); })).catch(() => {});
   }
+  refreshAll();
   const up = await checkForUpdate();
   if (up.apkUrl) { toast(t('newApk'), 8000); $('#toast').onclick = () => window.open(up.apkUrl, '_blank'); }
 }
