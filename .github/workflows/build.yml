@@ -32,7 +32,7 @@ jobs:
           java-version: 21
 
       - name: Install
-        run: npm ci
+        run: npm ci --ignore-scripts
 
       - name: Version
         run: echo "VERSION=0.1.${{ github.run_number }}" >> "$GITHUB_ENV"
@@ -60,6 +60,32 @@ jobs:
             gh release upload voices-v1 "vdl/$key.onnx" "vdl/$key.onnx.json" --clobber
             rm -f vdl/*
           done < voices-to-mirror.txt
+
+      - name: Copy offline AI translator (NLLB-200) to our own release (once)
+        run: |
+          if ! gh release view models-v1 >/dev/null 2>&1; then
+            gh release create models-v1 --title "Offline AI models" --notes "NLLB-200 (Meta, CC-BY-NC 4.0) and its runtime, copied here so the app can download them from GitHub." --latest=false
+          fi
+          existing=$(gh release view models-v1 --json assets -q '.assets[].name')
+          HF=https://huggingface.co/Xenova/nllb-200-distilled-600M/resolve/main
+          mkdir -p mdl
+          for f in config.json generation_config.json tokenizer.json tokenizer_config.json special_tokens_map.json onnx/encoder_model_quantized.onnx onnx/decoder_model_merged_quantized.onnx; do
+            name="nllb600m--$(echo $f | tr / -)"
+            if echo "$existing" | grep -qx "$name"; then continue; fi
+            curl -fsSL -o "mdl/$name" "$HF/$f"
+            ls -la "mdl/$name"
+            gh release upload models-v1 "mdl/$name" --clobber
+            rm -f "mdl/$name"
+          done
+          ORT=node_modules/@huggingface/transformers/node_modules/onnxruntime-web/dist
+          [ -d "$ORT" ] || ORT=node_modules/onnxruntime-web/dist
+          for f in ort-wasm-simd-threaded.jsep.mjs ort-wasm-simd-threaded.jsep.wasm; do
+            name="tfrt--$f"
+            if echo "$existing" | grep -qx "$name"; then continue; fi
+            cp "$ORT/$f" "mdl/$name"
+            gh release upload models-v1 "mdl/$name" --clobber
+          done
+          gh release view models-v1 --json assets -q '.assets[] | "\(.name) \(.size)"'
 
       - name: Build web app
         run: node scripts/build.mjs --version "$VERSION"

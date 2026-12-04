@@ -23,6 +23,7 @@
     "@capgo/capacitor-updater": "^8.54.2",
     "@diffusionstudio/piper-wasm": "^1.0.0",
     "@fontsource/montserrat": "^5.3.0",
+    "@huggingface/transformers": "^4.3.2",
     "jszip": "^3.10.2",
     "onnxruntime-web": "^1.31.1",
     "pdfjs-dist": "^6.5.438",
