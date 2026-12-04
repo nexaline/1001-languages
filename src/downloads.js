@@ -34,9 +34,26 @@ async function load() {
 }
 
 // files: [{url, path}] where path is inside the app's private files folder.
+// Android 13+: a download only survives closing the app if we may show its notification.
+async function askNotifications() {
+  try {
+    const { LocalNotifications } = await import('@capacitor/local-notifications');
+    const st = await LocalNotifications.checkPermissions();
+    if (st.display !== 'granted') await LocalNotifications.requestPermissions();
+  } catch { /* older Android: nothing to ask */ }
+}
+
+async function removeFiles(files) {
+  for (const f of files || []) await Filesystem.deleteFile({ path: f.path, directory: Directory.Data }).catch(() => {});
+}
+
 export async function start(id, title, files) {
   const p = await load();
   if (!p) throw new Error('only on the phone');
+  await askNotifications();
+  const old = job(id);
+  if (old?.native) { try { await p.stop({ id: old.native }); } catch { /* gone */ } }
+  await removeFiles(files);
   for (const f of files) {
     const dir = f.path.slice(0, f.path.lastIndexOf('/'));
     if (dir) await Filesystem.mkdir({ path: dir, directory: Directory.Data, recursive: true }).catch(() => {});
@@ -63,6 +80,7 @@ export async function cancel(id) {
   const j = job(id);
   if (!j) return;
   try { await (await load())?.stop({ id: j.native }); } catch { /* already gone */ }
+  await removeFiles(j.files); // never leave half-downloaded files that look installed
   update(id, null);
 }
 
